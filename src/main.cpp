@@ -128,15 +128,6 @@ void time_update() {
     main_text.text(time_buffer);
 }
 
-static rectf correct_aspect(const rect16& r, float aspect) {
-    rect16 result = r;
-    if (aspect>=1.f) {
-        result.y2 /= aspect;
-    } else {
-        result.x2 *= aspect;
-    }
-    return (rectf)result;
-}
 static bool create_wifi_icon(uint16_t icon_size) {
     // create a new bitmap in 8-bit grayscale
     auto bmp = create_bitmap<gsc_pixel<8>>({icon_size,icon_size});
@@ -159,13 +150,8 @@ static bool create_wifi_icon(uint16_t icon_size) {
         free(bmp.begin());
         return false;
     }
-    sizef cps = connectivity_wifi_dimensions;
-    // scale it
-    gfx::rectf corrected = correct_aspect(bmp.bounds(), cps.aspect_ratio());
-    // center it
-    corrected.center_inplace((gfx::rectf)bmp.bounds());
     // create a transformation matrix using it to fit to the bounding box
-    matrix fit = matrix::create_fit_to(cps,corrected);
+    matrix fit = matrix::create_fit_preserve(connectivity_wifi_dimensions,(rectf)bmp.bounds());
     connectivity_wifi.seek(0); // make sure we're at the beginning
     if(gfx_result::success!=cvs.render_svg(connectivity_wifi,fit)) {
         puts("Error rasterizing SVG");
