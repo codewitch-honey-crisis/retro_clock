@@ -19,8 +19,19 @@ cmdargParser.add_argument("-c","--compress", required= False, help = "Indicates 
 cmdargParser.add_argument("-i","--indent", required=False,help = "Indicates the number of spaces to indent each line")
 cmdargParser.add_argument("-l","--eol",required=False,default="unix",help="Indicates the style of line ending to use, either \"windows\", \"unix\" or \"apple\"",type=str)
 cmdargParser.add_argument("-a","--append", required= False, help = "Append to the output file",action="store_true")
+cmdargParser.add_argument("--progmem", required= False, help = "Places generated content in program memory (PROGMEM/PSTR) for Arduino targets. The block function must read it with memcpy_P() or equivalent",action="store_true")
 
 cmdargs = cmdargParser.parse_args()
+
+def toBlockLiteral(literal):
+    if cmdargs.progmem == True:
+        return f"PSTR({literal})"
+    return literal
+
+def dataFieldDeclStart():
+    if cmdargs.progmem == True:
+        return "static const unsigned char http_response_data[] PROGMEM = {"
+    return "static const unsigned char http_response_data[] = {"
 
 def deflate_encode(content):
     deflate_compress = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
@@ -109,7 +120,7 @@ def emitRawResponseBlock(input):
     global cmdargs
     if len(input) > 0:
         data = input.encode("utf-8")
-        emit(f"{cmdargs.block} ({toSZLiteralBytes(data,len(cmdargs.block))}, {len(data)}, {cmdargs.state});{eol}")
+        emit(f"{cmdargs.block} ({toBlockLiteral(toSZLiteralBytes(data,len(cmdargs.block)))}, {len(data)}, {cmdargs.state});{eol}")
 
 def emitResponseBlock(content):
     global eol
@@ -118,7 +129,7 @@ def emitResponseBlock(content):
     if len(chunked) > 0:
         bytes = chunked.encode("utf-8")
         emit(cmdargs.block+"(")
-        emit(toSZLiteralBytes(bytes,len(cmdargs.block)+1))
+        emit(toBlockLiteral(toSZLiteralBytes(bytes,len(cmdargs.block)+1)))
         emit(", ")
         emit(len(bytes))
         emit(", ")
@@ -157,7 +168,7 @@ def processCompression(inpba):
 def emitDataFieldDecl(prologue, data):
     global eol
     length = len(data)
-    emit("static const unsigned char http_response_data[] = {")
+    emit(dataFieldDeclStart())
     prodata = prologue.encode("utf-8")
     prodatalen = len(prodata)
     i = 0
@@ -193,7 +204,7 @@ def emitText(text):
     length = len(text)
     if length > 0:
         data = text.encode("utf-8")
-        emit(f"{cmdargs.block}({toSZLiteralBytes(data,len(cmdargs.block)+1)}, {len(data)}, {cmdargs.state});{eol}")
+        emit(f"{cmdargs.block}({toBlockLiteral(toSZLiteralBytes(data,len(cmdargs.block)+1))}, {len(data)}, {cmdargs.state});{eol}")
 
 def extToType(ext):
     type = "application/octet-stream"

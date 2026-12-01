@@ -1,5 +1,5 @@
 import argparse
-from visualfa import FA, FARange, FAProgress, FACharacterClasses, FATransition
+from luthor import CodepointDfa, DfaState, Builder, compile_dfa, fsm_escape
 from urllib.parse import quote
 import os
 from glob import glob
@@ -26,114 +26,37 @@ cmdargParser.add_argument("-m","--handlerfsm", required= False, help = "Generate
 cmdargParser.add_argument("-u","--urlmap", help = "Generates handler mappings from a map file. <headersfsm> must be specified",required=False,type=str)
 cmdargParser.add_argument("-I","--indent", required=False,default=0, help = "Indicates the number of spaces to indent each line",type=int)
 cmdargParser.add_argument("-l","--eol",required=False,default="unix",help="Indicates the style of line ending to use, either \"windows\", \"unix\" or \"apple\"",type=str)
-cmdargParser.add_argument("-d","--dfa", required= False, help = "Generate a DFA graph to the specified file. <headersfsm> must be specified",type = str)
-
+cmdargParser.add_argument("--progmem", required= False, help = "Places generated content in program memory (PROGMEM/PSTR) for Arduino targets. The block function must read it with memcpy_P() or equivalent",action="store_true")
 cmdargs = cmdargParser.parse_args()
 
-res_c_runner = """int adv = 0;
-int tlen;
-TYPE tto;
-TYPE prlen;
-TYPE pcmp;
-int i, j;
-int ch;
-TYPE state = 0;
-TYPE acc = -1;
-bool done;
-bool result;
-ch = (path_and_query[adv]=='\\0'||path_and_query[adv]=='?') ? -1 : path_and_query[adv++];
-while (ch != -1) {
-	result = false;
-	acc = -1;
-	done = false;
-	while (!done) {
-	start_dfa:
-		done = true;
-		acc = fsm_data[state++];
-		tlen = fsm_data[state++];
-		for (i = 0; i < tlen; ++i) {
-			tto = fsm_data[state++];
-			prlen = fsm_data[state++];
-			for (j = 0; j < prlen; ++j) {
-				pcmp = fsm_data[state++];
-				if (ch < pcmp) {
-					state += (prlen - (j + 1));
-					break;
-				}
-				if (ch == pcmp) {
-					result = true;
-					ch = (path_and_query[adv] == '\\0' || path_and_query[adv] == '?') ? -1 : path_and_query[adv++];
-					state = tto;
-					done = false;
-					goto start_dfa;
-				}
-			}
-		}
-		if (acc != -1 && result) {
-			if (path_and_query[adv]=='\\0' || path_and_query[adv]=='?') {
-				return (int)acc;
-			}
-			return -1;
-		}
-		ch = (path_and_query[adv] == '\\0' || path_and_query[adv] == '?') ? -1 : path_and_query[adv++];
-		state = 0;
-	}
+res_c_runner = """const unsigned char* s = (const unsigned char*)path_and_query;
+int state = 1, accept = -1, bol = 1;
+for (;; s++) {
+	int at_end = *s == '\\0' || *s == '?';
+	if (bol && fsm_data[state + 1] != -1) state = fsm_data[state + 1];                         /* ^ */
+	if ((at_end || *s == fsm_data[0]) && fsm_data[state + 2] != -1) state = fsm_data[state + 2];     /* $ */
+	if (at_end) return fsm_data[state];
+	int c = *s, next = -1;
+	const TYPE* r = fsm_data + state + 4;
+	for (int k = 0; k < fsm_data[state + 3] && c >= r[0]; k++, r += 3)
+		if (c <= r[1]) { next = r[2]; break; }
+	if (next == -1) break;
+	state = next;
+	bol = (c == fsm_data[0]);
 }
-return -1;
+return accept;
 """
-res_c_runner_ranges = """int adv = 0;
-int tlen;
-TYPE tto;
-TYPE prlen;
-TYPE pmin;
-TYPE pmax;
-int i, j;
-int ch;
-TYPE state = 0;
-TYPE acc = -1;
-bool done;
-bool result;
-ch = (path_and_query[adv]=='\\0'||path_and_query[adv]=='?') ? -1 : path_and_query[adv++];
-while (ch != -1) {
-	result = false;
-	acc = -1;
-	done = false;
-	while (!done) {
-	start_dfa:
-		done = true;
-		acc = fsm_data[state++];
-		tlen = fsm_data[state++];
-		for (i = 0; i < tlen; ++i) {
-			tto = fsm_data[state++];
-			prlen = fsm_data[state++];
-			for (j = 0; j < prlen; ++j) {
-				pmin = fsm_data[state++];
-				pmax = fsm_data[state++];
-				if (ch < pmin) {
-					state += ((prlen - (j + 1)) * 2);
-					break;
-				}
-				if (ch <= pmax) {
-					result = true;
-					ch = (path_and_query[adv] == '\\0' || path_and_query[adv] == '?') ? -1 : path_and_query[adv++];
-					state = tto;
-					done = false;
-					goto start_dfa;
-				}
-			}
-		}
-		if (acc != -1 && result) {
-			if (path_and_query[adv]=='\\0' || path_and_query[adv]=='?') {
-				return (int)acc;
-			}
-			return -1;
-		}
-		ch = (path_and_query[adv] == '\\0' || path_and_query[adv] == '?') ? -1 : path_and_query[adv++];
-		state = 0;
-	}
-}
-return -1;
-"""
+
+def toBlockLiteral(literal):
+    if cmdargs.progmem == True:
+        return f"PSTR({literal})"
+    return literal
+
+def dataFieldDeclStart():
+    if cmdargs.progmem == True:
+        return "static const unsigned char http_response_data[] PROGMEM = {"
+    return "static const unsigned char http_response_data[] = {"
+
 def toSZLiteralBytes(data, startSpacing = 0):
     global eol
     length = len(data)
@@ -206,12 +129,12 @@ def emitRawResponseBlock(input):
     global cmdargs
     if len(input) > 0:
         data = input.encode("utf-8")
-        emit(f"{cmdargs.block} ({toSZLiteralBytes(data,len(cmdargs.block))}, {len(data)}, {cmdargs.state});{eol}")
+        emit(f"{cmdargs.block} ({toBlockLiteral(toSZLiteralBytes(data,len(cmdargs.block)))}, {len(data)}, {cmdargs.state});{eol}")
 
 def emitDataFieldDecl(prologue, data):
     global eol
     length = len(data)
-    emit("static const unsigned char http_response_data[] = {")
+    emit(dataFieldDeclStart())
     prodata = prologue.encode("utf-8")
     prodatalen = len(prodata)
     i = 0
@@ -302,197 +225,23 @@ def fsmReplaceTypes(s):
     s = s.replace("INT32", "int32_t")
     return s
 
-def toRangeArray(fa):
-    working = []
-    closure = fa.fillClosure()
-    hasUnicode = False
-    stateIndices = [0]*len(closure)
-    # fill in the state information
-    i = 0
-    while i < len(stateIndices):
-        cfa = closure[i]
-        stateIndices[i] = len(working)
-        # add the accept
-        working.append(cfa.acceptSymbol)
-        itrgp = cfa.fillInputTransitionRangesGroupedByState(True)
-        # add the number of transitions
-        working.append(len(itrgp))
-        for itr in itrgp.items():
-            # We have to fill in the following after the fact
-            # We don't have enough info here
-            # for now just drop the state index as a placeholder
-            working.append(closure.index(itr[0]))
-            # add the number of packed ranges
-            working.append(len(itr[1]))
-            if hasUnicode == False:
-                for r in itr[1]:
-                    if r.min < 128 and r.max == 1114111:
-                        continue
-                    if r.min > 127 or r.max > 127:
-                        hasUnicode = True
-                        break
-            rng = FARange.toPacked(itr[1])
-            # add the packed ranges
-            for r in rng:
-                working.append(r)
-        i += 1
-    # if it's not unicode, do it again but map the upper ranges to be ASCII instead of UTF-32
-    if hasUnicode == False:
-        working.clear()
-        i = 0
-        while i < len(stateIndices):
-            cfa = closure[i]
-            stateIndices[i] = len(working)
-            working.append(cfa.acceptSymbol)
-            itrgp = cfa.fillInputTransitionRangesGroupedByState(True)
-            working.append(len(itrgp))
-            for itr in itrgp.items():
-                working.append(closure.index(itr[0]))
-                working.append(len(itr[1]))
-                rngs = []
-                if hasUnicode == False:
-                    for r in itr[1]:
-                        if r.min < 128 and r.max == 1114111:
-                            rngs.append(FARange(r.min, 127))
-                        else:
-                            rngs.append(r)
-                rng = FARange.toPacked(rngs)
-                # add the packed ranges
-                for r in rng:
-                    working.append(r)
-            i += 1
-    result = working
-    state = 0
-    # now fill in the state indices
-    while state < len(result):
-        state += 1
-        tlen = result[state]
-        state += 1
-        i = 0
-        while i < tlen:
-            # patch the destination
-            result[state] = stateIndices[result[state]]
-            state += 1
-            prlen = result[state]
-            state += 1
-            state += prlen * 2
-            i += 1
-        
-    return result
-
-def toNonRangeArray(fa):
-    working = []
-    closure = fa.fillClosure()
-    stateIndices = [0] * len(closure)
-    hasUnicode = False
-    # fill in the state information
-    i = 0
-    while i < len(stateIndices):
-        cfa = closure[i]
-        stateIndices[i] = len(working)
-        # add the accept
-        working.append(cfa.acceptSymbol)
-        itrgp = cfa.fillInputTransitionRangesGroupedByState(True)
-        # add the number of transitions
-        working.append(len(itrgp))
-        for itr in itrgp.items():
-            # We have to fill in the following after the fact
-            # We don't have enough info here
-            # for now just drop the state index as a placeholder
-            working.append(closure.index(itr[0]))
-            # add the number of single inputs computed from the packed ranges
-            inputs = set()
-            for val in itr[1]:
-                if val.min > 127 or (val.max > 127 and (val.min == 0 and val.max == 1114111)==False):
-                    hasUnicode = True
-                j = val.min
-                while j <= val.max:
-                    inputs.add(j)
-                    j += 1
-            working.append(len(inputs))
-            for inp in inputs:
-                working.append(inp)
-        i += 1
-    if hasUnicode == False:
-        working.clear()
-        i = 0
-        while i < len(stateIndices):
-            cfa = closure[i]
-            stateIndices[i] = len(working)
-            # add the accept
-            working.append(cfa.acceptSymbol)
-            itrgp = cfa.fillInputTransitionRangesGroupedByState(True)
-            # add the number of transitions
-            working.append(len(itrgp))
-            for itr in itrgp.items():
-                # We have to fill in the following after the fact
-                # We don't have enough info here
-                # for now just drop the state index as a placeholder
-                working.append(closure.index(itr[0]))
-                # add the number of single inputs computed from the packed ranges
-                inputs = set()
-                for val in itr[1]:
-                    if val.min == 0 and val.max == 1114111:
-                        j = 0
-                        while j < 128:
-                            inputs.add(j)
-                            j+=1
-                    else:
-                        j = val.min
-                        while j <= val.max:
-                            if j > 127:
-                                raise Exception("Invalid internal code")
-                            inputs.add(j)
-                            j += 1
-                working.append(len(inputs))
-                for inp in inputs:
-                    working.append(inp)
-            i += 1
-    result = working
-    state = 0
-    # now fill in the state indices
-    while state < len(result):
-        state += 1
-        tlen = result[state]
-        state += 1
-        i = 0
-        while i < tlen:
-            # patch the destination
-            result[state] = stateIndices[result[state]]
-            state += 1
-            prlen = result[state]
-            state += 1
-            state += prlen
-            i += 1
-    return result
-
-def emitFsm(handlers, maps, file):
+def emitFsm(handlers, maps):
     hfas = [None] * (len(handlers) + len(maps))
     i = 0
     while i < len(handlers):
         h = handlers[i]
-        hfas[i] = FA.literal(FA.toUtf32(h[1]), i)
+        hfas[i] = fsm_escape(h[1])
         i += 1
     i = 0
     while i < len(maps):
         if maps[i][1] == True:
-            hfas[i + len(handlers)] = FA.literal(maps[i][0], i + len(handlers))
+            hfas[i + len(handlers)] = fsm_escape(maps[i][0])
         else:
-            hfas[i + len(handlers)] = FA.parse(maps[i][0], i + len(handlers))
+            hfas[i + len(handlers)] = maps[i][0]
         i += 1
-    lexer = FA.toLexer(hfas, True)
-    if (not (file is None)) and len(file) > 0:
-        print(f"Emitting DFA to {file}")
-        lexer.renderToFile(file)
-
-    fsmData = toRangeArray(lexer)
-    rsrc = res_c_runner_ranges
-    nrfsmData = toNonRangeArray(lexer)
-    if len(nrfsmData) <= len(fsmData):
-        rsrc = res_c_runner
-        fsmData = nrfsmData
-        nrfsmData = None
-    
+    lexer = Builder.build(hfas, False)
+    fsmData = compile_dfa(lexer)
+    rsrc = res_c_runner
     width = fsmWidthBytes(fsmData)
     emit(f"static const {fsmWidthToSignedType(width)} fsm_data[] = {{")
     i = 0
@@ -517,6 +266,7 @@ def emitFsm(handlers, maps, file):
             case _:
                 s = line.replace("TYPE","INT32")
         s = fsmReplaceTypes(s)
+        s = s.replace("RULE_COUNT",str(len(hfas)))
         emit(s+eol)
 
 def run():
@@ -531,9 +281,6 @@ def run():
     
     if (not (cmdargs.urlmap is None)) and cmdargs.handlerfsm == False:
         raise Exception("--handlersfsm must be specified with --urlmap")
-    
-    if (not (cmdargs.dfa is None)) and cmdargs.handlerfsm == False:
-        raise Exception("--handlersfsm must be specified with --dfa")
     
     if cmdargs.eol == "windows":
         eol = "\r\n"
@@ -682,15 +429,15 @@ def run():
             handlersList.append(("/" + mname, "/" + pathUrlEncode(mname), f"{cmdargs.prefix}content_{f[0]}"))
         
         handlersList.sort(key=lambda x: x[0])
-
+ 
         emit(f"#define {cmdargs.prefix.upper()}RESPONSE_HANDLER_COUNT {len(handlersList) + len(mapList)}{eol}")
-        emit("typedef struct { const char* path; const char* path_encoded; void (* handler) (void* arg); } "+f"{cmdargs.prefix}response_handler_t;{eol}")
-        emit(f"extern {cmdargs.prefix}response_handler_t {cmdargs.prefix}response_handlers[{cmdargs.prefix.upper()}RESPONSE_HANDLER_COUNT];{eol}")
-
+ 
         emit(f"#ifdef __cplusplus{eol}")
         emit("extern \"C\" {"+eol)
         emit(f"#endif{eol}")
         emit(eol)
+        emit("typedef struct { const char* path; const char* path_encoded; void (* handler) (void* arg); } "+f"{cmdargs.prefix}response_handler_t;{eol}")
+        emit(f"extern {cmdargs.prefix}response_handler_t {cmdargs.prefix}response_handlers[{cmdargs.prefix.upper()}RESPONSE_HANDLER_COUNT];{eol}")
 
         for f in files.items():
             p = os.path.relpath(f[1],os.path.abspath(cmdargs.input)).replace(os.path.sep, '/')
@@ -751,7 +498,7 @@ def run():
             oldindent = indent
             indent += "    "
             emit("    ") # hack to correct indent
-            emitFsm(handlersList, mapList,cmdargs.dfa)
+            emitFsm(handlersList, mapList)
             indent = oldindent
             emit(eol) # hack to correct indent
             emit("}"+eol)
@@ -766,10 +513,12 @@ def run():
             if ext.lower() == ".clasp":
                 cmd = ["python","clasp.py"]
                 cmd.append(f"{f[1]}")
-                cmd.append(f"-l unix")
-                cmd.append(f"-b {cmdargs.block}")
-                cmd.append(f"-e {cmdargs.expr}")
-                cmd.append(f"-s {cmdargs.state}")
+                cmd += ["-l", "unix"]
+                cmd += ["-b", cmdargs.block]
+                cmd += ["-e", cmdargs.expr]
+                cmd += ["-s", cmdargs.state]
+                if cmdargs.progmem == True:
+                    cmd.append("--progmem")
                 oldindent = indent
                 indent += "    "
                 if len(prolStr) > 0:
@@ -788,11 +537,13 @@ def run():
             else:
                 cmd = ["python","clstat.py"]
                 cmd.append(f"{f[1]}")
-                cmd.append("-S 200")
-                cmd.append("-T OK")
-                cmd.append(f"-l unix")
-                cmd.append(f"-b {cmdargs.block}")
-                cmd.append(f"-s {cmdargs.state}")
+                cmd += ["-S", "200"]
+                cmd += ["-T", "OK"]
+                cmd += ["-l", "unix"]
+                cmd += ["-b", cmdargs.block]
+                cmd += ["-s", cmdargs.state]
+                if cmdargs.progmem == True:
+                    cmd.append("--progmem")
                 if cmdargs.nostatus == True:
                     cmd.append("-n")
                 oldindent = indent
