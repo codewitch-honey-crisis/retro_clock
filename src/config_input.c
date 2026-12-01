@@ -7,9 +7,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-void config_input_update(void) {
+void config_input_update(void(*before_update)(void)) {
 #ifdef BUTTON
     if(panel_button_read_all()) {    
+        if(before_update!=NULL) {
+            before_update();
+        }
         config_add_value("configure","");
         esp_restart();
     }
@@ -20,7 +23,9 @@ void config_input_update(void) {
     size_t count = 1;
     panel_touch_read_raw(&count,&x,&y,&s);
     if(count) {
-       
+        if(before_update!=NULL) {
+            before_update();
+        }
         config_add_value("configure","");
         esp_restart();
     }

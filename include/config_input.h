@@ -5,7 +5,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-void config_input_update(void);
+void config_input_update(void(*before_update)(void));
 #ifdef __cplusplus
 }
 #endif

@@ -39,6 +39,8 @@ using icon_t = painter<surface_t>;
 using qr_t = qrcode<surface_t>;
 
 screen_t main_screen;
+screen_t load_screen;
+label_t load_label;
 label_t main_text;
 label_t main_ghost;
 icon_t main_wifi;
@@ -206,11 +208,28 @@ static char wifi_ssid[65];
 static char wifi_pass[129];
 static bool wifi_connected_old = false;
 static bool wifi_connected = false;
+void before_switch() {
+    load_screen.dimensions({LCD_WIDTH, LCD_HEIGHT});
+    load_label.bounds(srect16(spoint16::zero(),ssize16(LCD_WIDTH,main_text_font.line_height())).center_vertical(load_screen.bounds()));
+    load_label.color(ucolor_t::white);
+    load_label.text("Loading...");
+    main_text_font   = tt_font(text_font,LCD_HEIGHT/8,font_size_units::px);
+    main_text_font.initialize();
+    load_label.font(main_text_font);
+    load_label.text_justify(uix_justify::top_middle);
+    load_screen.register_control(load_label);
+    load_screen.background_color(color_t::sky_blue);
+    
+    lcd.active_screen(load_screen);
+    update_display();
+}
 static void clock_app(void) {
+    lcd.active_screen(main_screen);
     face_draw_cache.max_entries(16);
     face_draw_cache.initialize();
     face_measure_cache.max_entries(16);
     face_measure_cache.initialize();
+    main_text_font.initialize();
     time_offset = 0;
     char buf[65];
     if(config_get_value("tzoffset",0,buf,sizeof(buf)-1)) {
@@ -226,7 +245,6 @@ static void clock_app(void) {
         ghost_color = light_ghost_color;
         back_color = light_back_color;
     }
-    main_text_font.initialize();
     // find the appropriate size for the font
     text_info face_ti(time_military?face_ghost_text_mil:face_ghost_text, main_text_font);
     size16 face_area;
@@ -321,7 +339,7 @@ static void clock_app(void) {
             }
             main_text.visible(true);
         }
-        config_input_update();
+        config_input_update(before_switch);
         update_display();
     }
 }
@@ -338,6 +356,7 @@ static void portal_on_connect(void* state) {
 }
 char qr_text[513];
 static void portal_app(void) {
+    lcd.active_screen(main_screen);
     config_clear_values("configure");
     captive_portal_on_sta_connect(portal_on_connect,nullptr);
     if(!captive_portal_init()) {
@@ -428,6 +447,7 @@ extern "C" void app_main(void) {
         gen_device_id();
     }
     bool cfg = config_get_value("configure",0,NULL,0);
+    
     main_screen.dimensions({LCD_WIDTH, LCD_HEIGHT});
     if(cfg) {
         portal_app();
