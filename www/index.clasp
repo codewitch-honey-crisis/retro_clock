@@ -105,7 +105,7 @@
                     <label for="tz" class="form-label">Timezone</label>
                     <div class="select-wrapper">
                         <select name="tz" id="tz" class="form-select" aria-label="Select timezone"><%
-                        for(size_t i = 0;i<TIMEZONES_COUNT;++i) {
+                        for(size_t i = 0;i<timezones_size;++i) {
                             snprintf(numbuf,sizeof(numbuf),"%u",(unsigned)i);
                             %>
                             <option value="<%=numbuf%>"<%if(i==tz_selected){%> selected<%}%>><%httpd_send_html(timezones[i].name,resp_arg);%></option><%

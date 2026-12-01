@@ -386,7 +386,7 @@ static void parse_url_and_apply(const char* url) {
     if(set_tz) {
         char* endp = NULL;
         long idx = strtol(tz,&endp,10);
-        if(endp!=tz && idx>=0 && idx<(long)TIMEZONES_COUNT) {
+        if(endp!=tz && idx>=0 && idx<(long)timezones_size) {
             char buf[32];
             snprintf(buf,sizeof(buf),"%ld",timezones[idx].offset);
             config_clear_values("tzoffset");

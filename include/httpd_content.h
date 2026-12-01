@@ -293,7 +293,7 @@ void httpd_content_index_clasp(void* resp_arg) {
         "                 <select name=\"tz\" id=\"tz\" class=\"form-select\" aria-label=\"Selec"
         "t timezone\">\r\n", 877, resp_arg);
     
-                            for(size_t i = 0;i<TIMEZONES_COUNT;++i) {
+                            for(size_t i = 0;i<timezones_size;++i) {
                                 snprintf(numbuf,sizeof(numbuf),"%u",(unsigned)i);
                                 
     httpd_send_block("2c\r\n\n                            <option value=\"\r\n", 50, resp_arg);

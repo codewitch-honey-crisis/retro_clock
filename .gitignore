@@ -7,3 +7,4 @@ __pycache__
 data/wifi.txt
 build/
 include/httpd_content.h
+include/httpd_content.h
