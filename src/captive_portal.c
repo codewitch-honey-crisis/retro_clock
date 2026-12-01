@@ -1,6 +1,7 @@
 #ifdef ESP_PLATFORM
 #include "captive_portal.h"
 
+#include <ctype.h>
 #include <memory.h>
 #include <string.h>
 #include <sys/param.h>
@@ -32,12 +33,16 @@ typedef struct {
     int fd;
     char path_and_query[513];
 } httpd_async_resp_arg_t;
+// max length of a query parameter name or (still url encoded) value
+#define HTTPD_QUERY_FIELD_MAX 256
 static void httpd_send_block(const char *data, size_t len, void *arg);
 static void httpd_send_expr(const char* data, void *arg);
+static void httpd_send_html(const char* text, void *arg);
 static const char* httpd_crack_query(const char* url_part, char* name,
                                      char* value);
 static char* httpd_url_decode(char* dst, size_t dstlen, const char* src);
 
+#include "timezones.h"
 #define HTTPD_CONTENT_IMPLEMENTATION
 #include "httpd_content.h"
 
@@ -48,15 +53,32 @@ static esp_netif_t* wifi_ap = NULL;
 static char* captive_portal_uri = NULL;
 static char wifi_ssid[129];
 static char wifi_pass[16];
-static wifi_ap_record_t wifi_ap_info[256];
-static size_t wifi_ap_info_size = 0;
-static void scan_for_wifi_ssid(void)
+// the de-duplicated list of SSIDs found during the scan, strongest first
+#define WIFI_SSID_LIST_MAX 64
+typedef struct {
+    char ssid[33];
+    int8_t rssi;
+} wifi_ssid_entry_t;
+static wifi_ssid_entry_t* wifi_ssid_list = NULL;
+static size_t wifi_ssid_list_size = 0;
+static int wifi_ssid_entry_cmp(const void* lhs, const void* rhs) {
+    return ((const wifi_ssid_entry_t*)rhs)->rssi - ((const wifi_ssid_entry_t*)lhs)->rssi;
+}
+// Scans the surrounding WiFi networks. This does double duty:
+// 1. It builds the list of visible SSIDs offered in the portal's network dropdown
+// 2. It picks a portal SSID that doesn't collide with any nearby network
+static void wifi_scan_networks_and_choose_portal_ssid(void)
 {
     strcpy(wifi_ssid,CAPTIVE_PORTAL_SSID1);
     char target[129];
     strcpy(target,CAPTIVE_PORTAL_SSID1);
     bool wifi_inited = false;
-
+    wifi_ap_record_t* ap_info = NULL;
+    if(wifi_ssid_list!=NULL) {
+        free(wifi_ssid_list);
+        wifi_ssid_list = NULL;
+    }
+    wifi_ssid_list_size = 0;
 
     esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
     if(sta_netif==NULL) {
@@ -67,9 +89,8 @@ static void scan_for_wifi_ssid(void)
     if(ESP_OK!=esp_wifi_init(&cfg)) {
         return;
     }
-    uint16_t ap_max = 256;
+    uint16_t ap_max = 0;
     uint16_t ap_count = 0;
-    memset(wifi_ap_info, 0, sizeof(wifi_ap_info));
 
     if(ESP_OK!=esp_wifi_set_mode(WIFI_MODE_STA)) {
         goto error;
@@ -88,18 +109,64 @@ static void scan_for_wifi_ssid(void)
         ESP_LOGE(TAG,"Error retreiving ap count");
         goto error;
     }
-    if(ESP_OK!=esp_wifi_scan_get_ap_records(&ap_max, wifi_ap_info)) {
+    ap_max = ap_count;
+    if(ap_max>0) {
+        ap_info = (wifi_ap_record_t*)malloc(sizeof(wifi_ap_record_t)*ap_max);
+        if(ap_info==NULL) {
+            ESP_LOGE(TAG,"Out of memory allocating scan records");
+            esp_wifi_clear_ap_list();
+            goto error;
+        }
+        wifi_ssid_list = (wifi_ssid_entry_t*)malloc(sizeof(wifi_ssid_entry_t)*MIN(ap_max,WIFI_SSID_LIST_MAX));
+        if(wifi_ssid_list==NULL) {
+            ESP_LOGE(TAG,"Out of memory allocating SSID list");
+            esp_wifi_clear_ap_list();
+            goto error;
+        }
+    }
+    if(ap_max==0) {
+        esp_wifi_clear_ap_list();
+    } else if(ESP_OK!=esp_wifi_scan_get_ap_records(&ap_max, ap_info)) {
         ESP_LOGE(TAG,"Error scanning records");
         esp_wifi_clear_ap_list();
         goto error;
     }
-    wifi_ap_info_size = ap_max;
+    // build the de-duplicated list of visible SSIDs.
+    // hidden networks report an empty SSID, so they're skipped
+    // (the portal lets the user type those in)
+    for(int i = 0;i<ap_max;++i) {
+        const char* ap_ssid = (const char*)ap_info[i].ssid;
+        if(!*ap_ssid) {
+            continue;
+        }
+        bool found = false;
+        for(size_t j = 0;j<wifi_ssid_list_size;++j) {
+            if(0==strcmp(wifi_ssid_list[j].ssid,ap_ssid)) {
+                found = true;
+                // keep the strongest signal for mesh/multi-AP networks
+                if(ap_info[i].rssi>wifi_ssid_list[j].rssi) {
+                    wifi_ssid_list[j].rssi = ap_info[i].rssi;
+                }
+                break;
+            }
+        }
+        if(!found && wifi_ssid_list_size<WIFI_SSID_LIST_MAX) {
+            wifi_ssid_entry_t* e = &wifi_ssid_list[wifi_ssid_list_size++];
+            strncpy(e->ssid,ap_ssid,sizeof(e->ssid)-1);
+            e->ssid[sizeof(e->ssid)-1]='\0';
+            e->rssi = ap_info[i].rssi;
+        }
+    }
+    if(wifi_ssid_list_size>1) {
+        qsort(wifi_ssid_list,wifi_ssid_list_size,sizeof(wifi_ssid_entry_t),wifi_ssid_entry_cmp);
+    }
+    // choose a portal SSID that doesn't collide with anything nearby
     int result = 1;
     bool done = false;
     while(!done) {
-            done = true;
-            for(int i = 0;i<ap_max;++i) {
-            if(0==strcmp((char*)wifi_ap_info[i].ssid,target)) {
+        done = true;
+        for(int i = 0;i<ap_max;++i) {
+            if(0==strcmp((char*)ap_info[i].ssid,target)) {
                 strcpy(target,CAPTIVE_PORTAL_SSID1);
                 itoa(++result,target+strlen(target),10);
                 done = false;
@@ -109,10 +176,13 @@ static void scan_for_wifi_ssid(void)
     esp_wifi_scan_stop();
     esp_wifi_disconnect();
     
-    ESP_LOGI(TAG, "Total APs scanned = %u, actual AP number ap_info holds = %u, result = %s", ap_count, ap_max,target);
+    ESP_LOGI(TAG, "Total APs scanned = %u, actual AP number ap_info holds = %u, unique SSIDs = %u, result = %s", ap_count, ap_max,(unsigned)wifi_ssid_list_size,target);
     
     strcpy(wifi_ssid,target);
 error:
+    if(ap_info!=NULL) {
+        free(ap_info);
+    }
     if(wifi_inited) {
         esp_wifi_stop();
         esp_wifi_deinit();
@@ -120,13 +190,13 @@ error:
     }
 }
 size_t captive_portal_get_ap_list_size() {
-    return wifi_ap_info_size;
+    return wifi_ssid_list_size;
 }
 const char* captive_portal_get_ap_list_ssid(size_t index) {
-    if(index >= wifi_ap_info_size) {
+    if(wifi_ssid_list==NULL || index >= wifi_ssid_list_size) {
         return NULL;
     }
-    return (const char*)wifi_ap_info[index].ssid;
+    return wifi_ssid_list[index].ssid;
 }
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                                int32_t event_id, void* event_data) {
@@ -250,13 +320,18 @@ static bool dhcp_set_captiveportal_url(void) {
 // parse the query parameters and apply them to the settings.
 static void parse_url_and_apply(const char* url) {
     const char* query = strchr(url, '?');
-    char ssid[64];
+    // ssid typed in by hand (hidden networks, or anything not in the scan)
+    char ssid[129];
     ssid[0]='\0';
-    char pass[64];
+    // ssid picked from the scanned network dropdown. Empty means "Other"
+    char ssid_sel[129];
+    ssid_sel[0]='\0';
+    char pass[129];
     pass[0]='\0';
-    char tz[64];
-    char name[64];
-    char value[64];
+    char tz[32];
+    tz[0]='\0';
+    char name[HTTPD_QUERY_FIELD_MAX+1];
+    char value[HTTPD_QUERY_FIELD_MAX+1];
     bool restart = false;
     bool set_creds = false;
     bool set_tz = false;
@@ -273,13 +348,17 @@ static void parse_url_and_apply(const char* url) {
                 set_creds=true;
                 httpd_url_decode(ssid,sizeof(ssid),value);
             }
+            if(0==strcmp("ssidsel",name)) {
+                set_creds=true;
+                httpd_url_decode(ssid_sel,sizeof(ssid_sel),value);
+            }
             if(0==strcmp("pass",name)) {
                 set_creds = true;
                 httpd_url_decode(pass,sizeof(pass),value);
             }
-            if(0==strcmp("tzoffset",name)) {
+            if(0==strcmp("tz",name)) {
                 set_tz=true;
-                strncpy(tz,value,sizeof(tz));
+                httpd_url_decode(tz,sizeof(tz),value);
             }
             if(0==strcmp("military",name)) {
                 set_military=true;
@@ -292,45 +371,50 @@ static void parse_url_and_apply(const char* url) {
             }
         }
     }
-    
+    // only apply settings when the form was actually submitted
+    if(!configured) {
+        return;
+    }
     if(set_creds) {
+        // a network picked from the dropdown wins over the typed in one
+        const char* final_ssid = ssid_sel[0]?ssid_sel:ssid;
         config_clear_values("wifi");
-        config_add_value("wifi",ssid);
+        config_add_value("wifi",final_ssid);
         config_add_value("wifi",pass);
         restart = true;
     }
     if(set_tz) {
-        float ofs = 0;
-        sscanf(tz,"%f",&ofs);
-        char buf[32];
-        snprintf(buf,31,"%ld",(long)ofs);
-        config_clear_values("tzoffset");
-        config_add_value("tzoffset",buf);
-        restart=true;
+        char* endp = NULL;
+        long idx = strtol(tz,&endp,10);
+        if(endp!=tz && idx>=0 && idx<(long)TIMEZONES_COUNT) {
+            char buf[32];
+            snprintf(buf,sizeof(buf),"%ld",timezones[idx].offset);
+            config_clear_values("tzoffset");
+            config_add_value("tzoffset",buf);
+            config_clear_values("timezone");
+            config_add_value("timezone",timezones[idx].name);
+            restart=true;
+        }
     }
     bool old_military = config_get_value("military",0,NULL,0);
+    config_clear_values("military");
     if(set_military) {
-        config_clear_values("military");
         config_add_value("military","1");
-        if(!restart) restart=set_military!=old_military;
-    } else {
-        config_clear_values("military");
-        if(!restart) restart=set_military!=old_military;
+    }
+    if(set_military!=old_military) {
+        restart = true;
     }
     bool old_dark = config_get_value("dark",0,NULL,0);
+    config_clear_values("dark");
     if(set_dark) {
-        config_clear_values("dark");
         config_add_value("dark","1");
-        if(!restart) restart=set_dark!=old_dark;
-    } else {
-        config_clear_values("dark");
-        if(!restart) restart=set_military!=old_military;
     }
-    if(configured) {
-        if(restart) {
-            puts("Configuration saved. Restarting");
-            esp_restart();
-        }
+    if(set_dark!=old_dark) {
+        restart = true;
+    }
+    if(restart) {
+        puts("Configuration saved. Restarting");
+        esp_restart();
     }
 }
 static esp_err_t httpd_err_handler(httpd_req_t *req, httpd_err_code_t error) {
@@ -496,7 +580,7 @@ bool captive_portal_init(void) {
         goto error;
     }
     loop_created = true;
-    scan_for_wifi_ssid();
+    wifi_scan_networks_and_choose_portal_ssid();
     
     // Initialize Wi-Fi including netif with default config
     wifi_ap = esp_netif_create_default_wifi_ap();
@@ -595,6 +679,41 @@ static void httpd_send_expr(const char* expr, void* arg) {
     }
     httpd_send_chunked(expr, strlen(expr), arg);
 }
+// sends text with HTML special characters escaped, so things like
+// SSIDs can be safely placed in element content and attribute values
+static void httpd_send_html(const char* text, void* arg) {
+    if (!text || !*text) {
+        return;
+    }
+    char buf[128];
+    size_t len = 0;
+    while (*text) {
+        const char* rep = NULL;
+        switch (*text) {
+            case '&': rep = "&amp;"; break;
+            case '<': rep = "&lt;"; break;
+            case '>': rep = "&gt;"; break;
+            case '"': rep = "&quot;"; break;
+            case '\'': rep = "&#39;"; break;
+            default: break;
+        }
+        size_t rlen = rep ? strlen(rep) : 1;
+        if (len + rlen > sizeof(buf)) {
+            httpd_send_chunked(buf, len, arg);
+            len = 0;
+        }
+        if (rep) {
+            memcpy(buf + len, rep, rlen);
+        } else {
+            buf[len] = *text;
+        }
+        len += rlen;
+        ++text;
+    }
+    if (len) {
+        httpd_send_chunked(buf, len, arg);
+    }
+}
 static const char* httpd_crack_query(const char* url_part, char* name,
                                      char* value) {
     if (url_part == NULL || !*url_part) return NULL;
@@ -605,7 +724,7 @@ static const char* httpd_crack_query(const char* url_part, char* name,
     size_t i = 0;
     char* name_cur = name;
     while (*url_part && *url_part != '=' && *url_part != '&') {
-        if (i < 64) {
+        if (i < HTTPD_QUERY_FIELD_MAX) {
             *name_cur++ = *url_part;
         }
         ++url_part;
@@ -620,7 +739,7 @@ static const char* httpd_crack_query(const char* url_part, char* name,
     i = 0;
     char* value_cur = value;
     while (*url_part && *url_part != '&') {
-        if (i < 64) {
+        if (i < HTTPD_QUERY_FIELD_MAX) {
             *value_cur++ = *url_part;
         }
         ++url_part;
@@ -631,6 +750,10 @@ static const char* httpd_crack_query(const char* url_part, char* name,
 }
 static char* httpd_url_decode(char* dst, size_t dstlen, const char* src) {
     char a, b;
+    if (!dstlen) {
+        return dst;
+    }
+    --dstlen; // reserve room for the null terminator
     while (*src && dstlen) {
         if ((*src == '%') && ((a = src[1]) && (b = src[2])) &&
             (isxdigit(a) && isxdigit(b))) {
@@ -656,9 +779,7 @@ static char* httpd_url_decode(char* dst, size_t dstlen, const char* src) {
             dstlen--;
         }
     }
-    if (dstlen) {
-        *dst++ = '\0';
-    }
+    *dst = '\0';
     return dst;
 }
 bool captive_portal_get_address(char* out_address,size_t out_address_length) {

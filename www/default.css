@@ -247,6 +247,62 @@ body::before {
   transform: translateY(-50%) rotate(180deg);
 }
 
+/* SSID "Other / hidden network" entry */
+.ssid-other {
+  margin-top: 0.875rem;
+}
+
+.form-sublabel {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.form-hint {
+  margin-top: 0.375rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+/* Password field with show/hide toggle */
+.password-wrapper {
+  position: relative;
+}
+
+.password-wrapper .form-input {
+  padding-right: 4.75rem;
+}
+
+.password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 0.5rem;
+  transform: translateY(-50%);
+  min-width: 3.75rem;
+  padding: 0.4rem 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-family: var(--font-display);
+  letter-spacing: 0.025em;
+  text-transform: uppercase;
+  color: var(--primary-color);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.password-toggle:hover {
+  background: var(--surface-hover);
+  border-color: var(--primary-color);
+}
+
+.password-toggle:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+}
+
 /* Checkbox Group */
 .checkbox-group {
   display: flex;
