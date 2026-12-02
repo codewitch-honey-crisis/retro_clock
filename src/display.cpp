@@ -96,7 +96,9 @@ void display_init(void) {
     lcd.update_mode(uix::screen_update_mode::direct);
     lcd.buffer_size((LCD_WIDTH*LCD_HEIGHT*LCD_BIT_DEPTH+7)/8);
     lcd.buffer1((uint8_t*)panel_lcd_framebuffer(0));
+#if ESPMON_FB_COUNT > 1
     lcd.buffer2((uint8_t*)panel_lcd_framebuffer(1));
+#endif
 #endif
     
     lcd.on_flush_callback(uix_flush);
