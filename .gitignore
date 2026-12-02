@@ -8,3 +8,4 @@ data/wifi.txt
 build/
 include/httpd_content.h
 include/httpd_content.h
+sdkconfig.ttgo-t1
