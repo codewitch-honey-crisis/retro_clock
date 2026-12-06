@@ -1,0 +1,23 @@
+<%@status code="200" text="OK"%>
+<%@header name="Content-Type" value="text/html; charset=utf-8"%><!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta name="theme-color" content="#2563eb">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="default">
+        <title>Configuration Saved</title>
+        <link rel="stylesheet" href="/default.css">
+    </head>
+    <body>
+        <div class="config-container">
+            <header class="config-header">
+                <div class="clock-icon"></div>
+                <h1 class="config-title">Configuration Saved</h1>
+                <p class="config-subtitle">The clock is restarting with your new settings.</p>
+            </header>
+            <p class="form-hint">This setup network will disappear in a moment, and your phone will go back to its usual network. You can close this page.</p>
+        </div>
+    </body>
+</html>

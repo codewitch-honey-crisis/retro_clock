@@ -410,7 +410,7 @@ def run():
         else:
             output = open(cmdargs.output,"w")
 
-    inputFile = open(cmdargs.input,"r")
+    inputFile = open(cmdargs.input,"r",encoding="utf-8-sig")
     statusCode = 200
     statusText = "OK"
     headers = ""

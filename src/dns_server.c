@@ -7,6 +7,8 @@
 
 #include <sys/param.h>
 #include <inttypes.h>
+#include <string.h>
+#include <strings.h>
 
 #include "esp_log.h"
 #include "esp_system.h"
@@ -20,42 +22,21 @@
 #include "dns_server.h"
 
 #define DNS_PORT (53)
-#define DNS_MAX_LEN (256)
-
-#define OPCODE_MASK (0x7800)
-#define QR_FLAG (1 << 7)
-#define QD_TYPE_A (0x0001)
-#define ANS_TTL_SEC (300)
+// largest query we take (plain DNS over UDP; EDNS0 extensions are dropped)
+#define DNS_QUERY_MAX (512)
+// what an answer adds to the query
+#define DNS_ANSWER_SIZE (16)
+#define DNS_HEADER_SIZE (12)
+#define DNS_TYPE_A (1)
+#define DNS_TYPE_ANY (255)
+#define DNS_CLASS_IN (1)
+#define DNS_CLASS_ANY (255)
+#define DNS_RCODE_FORMERR (1)
+#define DNS_RCODE_NOTIMP (4)
+// seconds; short, so phones don't hold on to the portal's address afterwards
+#define ANS_TTL_SEC (10)
 
 static const char *TAG = "portal_dns";
-
-// DNS Header Packet
-typedef struct __attribute__((__packed__))
-{
-    uint16_t id;
-    uint16_t flags;
-    uint16_t qd_count;
-    uint16_t an_count;
-    uint16_t ns_count;
-    uint16_t ar_count;
-} dns_header_t;
-
-// DNS Question Packet
-typedef struct {
-    uint16_t type;
-    uint16_t class;
-} dns_question_t;
-
-// DNS Answer Packet
-typedef struct __attribute__((__packed__))
-{
-    uint16_t ptr_offset;
-    uint16_t type;
-    uint16_t class;
-    uint32_t ttl;
-    uint16_t addr_len;
-    uint32_t ip_addr;
-} dns_answer_t;
 
 // DNS server handle
 struct dns_server_handle {
@@ -65,123 +46,134 @@ struct dns_server_handle {
     dns_entry_pair_t entry[];
 };
 
-/*
-    Parse the name from the packet from the DNS name format to a regular .-seperated name
-    returns the pointer to the next part of the packet
-*/
-static char *parse_dns_name(char *raw_name, char *parsed_name, size_t parsed_name_max_len)
+static void put16(uint8_t *p, uint16_t v)
 {
-
-    char *label = raw_name;
-    char *name_itr = parsed_name;
-    int name_len = 0;
-
-    do {
-        int sub_name_len = *label;
-        // (len + 1) since we are adding  a '.'
-        name_len += (sub_name_len + 1);
-        if (name_len > parsed_name_max_len) {
-            return NULL;
-        }
-
-        // Copy the sub name that follows the the label
-        memcpy(name_itr, label + 1, sub_name_len);
-        name_itr[sub_name_len] = '.';
-        name_itr += (sub_name_len + 1);
-        label += sub_name_len + 1;
-    } while (*label != 0);
-
-    // Terminate the final string, replacing the last '.'
-    parsed_name[name_len - 1] = '\0';
-    // Return pointer to first char after the name
-    return label + 1;
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
 }
 
-// Parses the DNS request and prepares a DNS response with the IP of the softAP
-static int parse_dns_request(char *req, size_t req_len, char *dns_reply, size_t dns_reply_max_len, dns_server_handle_t h)
+static uint16_t get16(const uint8_t *p)
 {
-    if (req_len > dns_reply_max_len) {
-        return -1;
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+// a reply that's just the header: an error code, no records
+static int reply_header_only(uint8_t *buf, uint8_t rcode)
+{
+    buf[2] = (uint8_t)(0x80 | (buf[2] & 0x79));  // QR, keep opcode and RD
+    buf[3] = rcode;
+    put16(buf + 4, 0);   // QDCOUNT
+    put16(buf + 6, 0);   // ANCOUNT
+    put16(buf + 8, 0);   // NSCOUNT
+    put16(buf + 10, 0);  // ARCOUNT
+    return DNS_HEADER_SIZE;
+}
+
+// the address the configured rules give for a name, or IPADDR_ANY for none
+static uint32_t lookup_rules(const char *name, dns_server_handle_t h)
+{
+    for (int i = 0; i < h->num_of_entries; ++i) {
+        // check if the name either corresponds to the entry, or if we should answer to all queries ("*")
+        if (strcmp(h->entry[i].name, "*") == 0 || strcasecmp(h->entry[i].name, name) == 0) {
+            if (h->entry[i].if_key) {
+                esp_netif_ip_info_t ip_info;
+                esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey(h->entry[i].if_key), &ip_info);
+                return ip_info.ip.addr;
+            } else if (h->entry[i].ip.addr != IPADDR_ANY) {
+                return h->entry[i].ip.addr;
+            }
+        }
     }
+    return IPADDR_ANY;
+}
 
-    // Prepare the reply
-    memset(dns_reply, 0, dns_reply_max_len);
-    memcpy(dns_reply, req, req_len);
+/*
+    Turns the query in buf[0..len) into its reply, in place. buf must hold
+    len + DNS_ANSWER_SIZE bytes. Returns the reply length, or 0 to send nothing.
 
-    // Endianess of NW packet different from chip
-    dns_header_t *header = (dns_header_t *)dns_reply;
-    ESP_LOGD(TAG, "DNS query with header id: 0x%X, flags: 0x%X, qd_count: %d",
-             ntohs(header->id), ntohs(header->flags), ntohs(header->qd_count));
-
-    // Not a standard query
-    if ((header->flags & OPCODE_MASK) != 0) {
+    A names the rules cover get an IPv4 address. Every other lookup type (AAAA,
+    HTTPS, SVCB...) and every name the rules don't cover gets "no error, but no
+    records", never "no such name": phones look up several types of the same
+    name at once, and a "no such name" on one of them can make the whole name
+    look unresolvable, so the phone's captive portal check never runs.
+*/
+static int build_dns_reply(uint8_t *buf, size_t len, size_t size, dns_server_handle_t h)
+{
+    if (len < DNS_HEADER_SIZE || len > size) {
         return 0;
     }
-
-    // Set question response flag
-    header->flags |= QR_FLAG;
-
-    uint16_t qd_count = ntohs(header->qd_count);
-    header->an_count = htons(qd_count);
-
-    int reply_len = qd_count * sizeof(dns_answer_t) + req_len;
-    if (reply_len > dns_reply_max_len) {
-        return -1;
+    if (buf[2] & 0x80) {
+        return 0;  // a response, not a query: never answer those
     }
-
-    // Pointer to current answer and question
-    char *cur_ans_ptr = dns_reply + req_len;
-    char *cur_qd_ptr = dns_reply + sizeof(dns_header_t);
-    char name[128];
-
-    // Respond to all questions based on configured rules
-    for (int qd_i = 0; qd_i < qd_count; qd_i++) {
-        char *name_end_ptr = parse_dns_name(cur_qd_ptr, name, sizeof(name));
-        if (name_end_ptr == NULL) {
-            ESP_LOGE(TAG, "Failed to parse DNS question: %s", cur_qd_ptr);
-            return -1;
-        }
-
-        dns_question_t *question = (dns_question_t *)(name_end_ptr);
-        uint16_t qd_type = ntohs(question->type);
-        uint16_t qd_class = ntohs(question->class);
-
-        ESP_LOGD(TAG, "Received type: %d | Class: %d | Question for: %s", qd_type, qd_class, name);
-
-        if (qd_type == QD_TYPE_A) {
-            esp_ip4_addr_t ip = { .addr = IPADDR_ANY };
-            // Check the configured rules to decide whether to answer this question or not
-            for (int i = 0; i < h->num_of_entries; ++i) {
-                // check if the name either corresponds to the entry, or if we should answer to all queries ("*")
-                if (strcmp(h->entry[i].name, "*") == 0 || strcmp(h->entry[i].name, name) == 0) {
-                    if (h->entry[i].if_key) {
-                        esp_netif_ip_info_t ip_info;
-                        esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey(h->entry[i].if_key), &ip_info);
-                        ip.addr = ip_info.ip.addr;
-                        break;
-                    } else if (h->entry->ip.addr != IPADDR_ANY) {
-                        ip.addr = h->entry[i].ip.addr;
-                        break;
-                    }
-                }
-            }
-            if (ip.addr == IPADDR_ANY) {    // no rule applies, continue with another question
-                continue;
-            }
-            dns_answer_t *answer = (dns_answer_t *)cur_ans_ptr;
-
-            answer->ptr_offset = htons(0xC000 | (cur_qd_ptr - dns_reply));
-            answer->type = htons(qd_type);
-            answer->class = htons(qd_class);
-            answer->ttl = htonl(ANS_TTL_SEC);
-
-            ESP_LOGD(TAG, "Answer with PTR offset: 0x%" PRIX16 " and IP 0x%" PRIX32, ntohs(answer->ptr_offset), ip.addr);
-
-            answer->addr_len = htons(sizeof(ip.addr));
-            answer->ip_addr = ip.addr;
-        }
+    if ((buf[2] & 0x78) != 0) {
+        return reply_header_only(buf, DNS_RCODE_NOTIMP);  // not a standard query
     }
-    return reply_len;
+    if (get16(buf + 4) != 1) {
+        return reply_header_only(buf, DNS_RCODE_FORMERR);  // exactly one question, please
+    }
+    // the name: length-prefixed labels, ending with a zero length.
+    // Also collected as a dotted string to match against the rules.
+    char name[256];
+    size_t name_len = 0;
+    size_t pos = DNS_HEADER_SIZE;
+    for (;;) {
+        if (pos >= len) {
+            return reply_header_only(buf, DNS_RCODE_FORMERR);
+        }
+        const uint8_t label = buf[pos];
+        if (label == 0) {
+            ++pos;
+            break;
+        }
+        if (label & 0xC0) {
+            // a compression pointer, which a lone question never needs
+            return reply_header_only(buf, DNS_RCODE_FORMERR);
+        }
+        if (pos + 1 + label > len || name_len + label + 1 > sizeof(name)) {
+            return reply_header_only(buf, DNS_RCODE_FORMERR);
+        }
+        if (name_len > 0) {
+            name[name_len++] = '.';
+        }
+        memcpy(name + name_len, buf + pos + 1, label);
+        name_len += label;
+        pos += label + 1;
+    }
+    name[name_len] = '\0';
+    if (pos + 4 > len) {
+        return reply_header_only(buf, DNS_RCODE_FORMERR);
+    }
+    const uint16_t qtype = get16(buf + pos);
+    const uint16_t qclass = get16(buf + pos + 2);
+    const size_t end = pos + 4;  // anything after the question (EDNS0) is dropped
+    uint32_t ip = IPADDR_ANY;
+    if ((qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY) &&
+        (qclass == DNS_CLASS_IN || qclass == DNS_CLASS_ANY)) {
+        ip = lookup_rules(name, h);
+    }
+    const bool answer = ip != IPADDR_ANY;
+    if (answer && end + DNS_ANSWER_SIZE > size) {
+        return 0;
+    }
+    ESP_LOGD(TAG, "type %u for %s -> %s", qtype, name, answer ? "address" : "no records");
+
+    buf[2] = (uint8_t)(0x80 | 0x04 | (buf[2] & 0x01));  // QR, AA, keep RD
+    buf[3] = 0x80;                                      // RA, no error
+    put16(buf + 6, answer ? 1 : 0);                     // ANCOUNT
+    put16(buf + 8, 0);                                  // NSCOUNT
+    put16(buf + 10, 0);                                 // ARCOUNT
+    if (!answer) {
+        return (int)end;  // "no error, no records" (NODATA)
+    }
+    uint8_t *a = buf + end;
+    put16(a, 0xC000 | DNS_HEADER_SIZE);  // the name: points at the question's
+    put16(a + 2, DNS_TYPE_A);
+    put16(a + 4, DNS_CLASS_IN);
+    put16(a + 6, (uint16_t)(ANS_TTL_SEC >> 16));
+    put16(a + 8, (uint16_t)ANS_TTL_SEC);
+    put16(a + 10, 4);
+    memcpy(a + 12, &ip, 4);  // already in network byte order
+    return (int)(end + DNS_ANSWER_SIZE);
 }
 
 /*
@@ -190,7 +182,8 @@ static int parse_dns_request(char *req, size_t req_len, char *dns_reply, size_t 
 */
 void dns_server_task(void *pvParameters)
 {
-    char rx_buffer[128];
+    // one server task, so static buffers: nothing on the heap or the stack per query
+    static uint8_t buffer[DNS_QUERY_MAX + DNS_ANSWER_SIZE];
     char addr_str[128];
     int addr_family;
     int ip_protocol;
@@ -220,41 +213,27 @@ void dns_server_task(void *pvParameters)
         ESP_LOGI(TAG, "Socket bound, port %d", DNS_PORT);
 
         while (handle->started) {
-            ESP_LOGI(TAG, "Waiting for data");
             struct sockaddr_in6 source_addr; // Large enough for both IPv4 or IPv6
             socklen_t socklen = sizeof(source_addr);
-            int len = recvfrom(sock, rx_buffer, sizeof(rx_buffer) - 1, 0, (struct sockaddr *)&source_addr, &socklen);
+            // one byte more than we take, to notice an oversized packet
+            int len = recvfrom(sock, buffer, DNS_QUERY_MAX + 1, 0, (struct sockaddr *)&source_addr, &socklen);
 
             // Error occurred during receiving
             if (len < 0) {
                 ESP_LOGE(TAG, "recvfrom failed: errno %d", errno);
                 close(sock);
+                sock = -1;
                 break;
             }
-            // Data received
-            else {
-                // Get the sender's ip address as string
-                if (source_addr.sin6_family == PF_INET) {
-                    inet_ntoa_r(((struct sockaddr_in *)&source_addr)->sin_addr.s_addr, addr_str, sizeof(addr_str) - 1);
-                } else if (source_addr.sin6_family == PF_INET6) {
-                    inet6_ntoa_r(source_addr.sin6_addr, addr_str, sizeof(addr_str) - 1);
-                }
-
-                // Null-terminate whatever we received and treat like a string...
-                rx_buffer[len] = 0;
-
-                char reply[DNS_MAX_LEN];
-                int reply_len = parse_dns_request(rx_buffer, len, reply, DNS_MAX_LEN, handle);
-                ESP_LOGI(TAG, "Received %d bytes from %s | DNS reply with len: %d", len, addr_str, reply_len);
-                if (reply_len <= 0) {
-                    ESP_LOGE(TAG, "Failed to prepare a DNS reply");
-                } else {
-                    
-                    int err = sendto(sock, reply, reply_len, 0, (struct sockaddr *)&source_addr, sizeof(source_addr));
-                    if (err < 0) {
-                        ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
-                        break;
-                    }
+            if (len > DNS_QUERY_MAX) {
+                continue;  // not plain DNS
+            }
+            int reply_len = build_dns_reply(buffer, (size_t)len, sizeof(buffer), handle);
+            if (reply_len > 0) {
+                int err = sendto(sock, buffer, reply_len, 0, (struct sockaddr *)&source_addr, socklen);
+                if (err < 0) {
+                    ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
+                    break;
                 }
             }
         }

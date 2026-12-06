@@ -46,7 +46,7 @@
                 <p class="config-subtitle">Set up your WiFi and timezone preferences</p>
             </header>
             
-            <form method="GET" action="." class="config-form">
+            <form method="GET" action="/" class="config-form">
                 <div class="form-group">
                     <label for="ssidsel" class="form-label">WiFi Network</label>
                     <div class="select-wrapper">

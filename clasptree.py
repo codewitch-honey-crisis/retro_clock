@@ -4,11 +4,14 @@ from urllib.parse import quote
 import os
 from glob import glob
 import subprocess
+import sys
 line = 1
 firstEmit = 1
 indent = ""
 eol = ""
 output = None
+# clasp.py and clstat.py live next to this script; run them with the same interpreter
+scriptDir = os.path.dirname(os.path.abspath(__file__))
 cmdargParser = argparse.ArgumentParser("clasptree")
 cmdargParser.add_argument("input", help="The root directory of the site to generate code for", type=str)
 cmdargParser.add_argument("-o","--output", help="The output file to produce", type=str,required=False)
@@ -30,21 +33,70 @@ cmdargParser.add_argument("--progmem", required= False, help = "Places generated
 cmdargs = cmdargParser.parse_args()
 
 res_c_runner = """const unsigned char* s = (const unsigned char*)path_and_query;
-int state = 1, accept = -1, bol = 1;
+int state = 1, bol = 1;
 for (;; s++) {
 	int at_end = *s == '\\0' || *s == '?';
-	if (bol && fsm_data[state + 1] != -1) state = fsm_data[state + 1];                         /* ^ */
-	if ((at_end || *s == fsm_data[0]) && fsm_data[state + 2] != -1) state = fsm_data[state + 2];     /* $ */
-	if (at_end) return fsm_data[state];
+	int b = bol, e = at_end || *s == fsm_data[0], n, acc, r;
+	for (;;) {	/* state header: h, then the count if h < 0, then accept, bol, eol as flags 1, 2, 4 say */
+		int h = fsm_data[state], to_bol = -1, to_eol = -1;
+		r = state + 1;
+		n = h >= 0 ? h >> 4 : fsm_data[r++];
+		acc = (h & 1) ? fsm_data[r++] : -1;
+		if (h & 2) to_bol = state + fsm_data[r++];
+		if (h & 4) to_eol = state + fsm_data[r++];
+		if (b && to_bol != -1) { state = to_bol; b = 0; continue; }	/* ^ */
+		if (e && to_eol != -1) { state = to_eol; b = e = 0; continue; }	/* $ */
+		break;
+	}
+	if (at_end) return acc;
 	int c = *s, next = -1;
-	const TYPE* r = fsm_data + state + 4;
-	for (int k = 0; k < fsm_data[state + 3] && c >= r[0]; k++, r += 3)
-		if (c <= r[1]) { next = r[2]; break; }
+	for (int k = 0; k < n; k++) {	/* sorted: min, max, jump, or -(c + 1), jump for a single c */
+		int lo = fsm_data[r++], hi;
+		if (lo < 0) { lo = -lo - 1; hi = lo; } else hi = fsm_data[r++];
+		if (c < lo) break;
+		if (c <= hi) { next = state + fsm_data[r]; break; }
+		r++;
+	}
 	if (next == -1) break;
 	state = next;
 	bol = (c == fsm_data[0]);
 }
-return accept;
+return -1;
+"""
+
+res_c_runner_progmem = """#define FSM_AT(i) ((TYPE)PGM_READER(&fsm_data[(i)]))
+const unsigned char* s = (const unsigned char*)path_and_query;
+const int sep = FSM_AT(0);
+int state = 1, bol = 1;
+for (;; s++) {
+	int at_end = *s == '\\0' || *s == '?';
+	int b = bol, e = at_end || *s == sep, n, acc, r;
+	for (;;) {	/* state header: h, then the count if h < 0, then accept, bol, eol as flags 1, 2, 4 say */
+		int h = FSM_AT(state), to_bol = -1, to_eol = -1;
+		r = state + 1;
+		n = h >= 0 ? h >> 4 : FSM_AT(r++);
+		acc = (h & 1) ? FSM_AT(r++) : -1;
+		if (h & 2) to_bol = state + FSM_AT(r++);
+		if (h & 4) to_eol = state + FSM_AT(r++);
+		if (b && to_bol != -1) { state = to_bol; b = 0; continue; }	/* ^ */
+		if (e && to_eol != -1) { state = to_eol; b = e = 0; continue; }	/* $ */
+		break;
+	}
+	if (at_end) return acc;
+	int c = *s, next = -1;
+	for (int k = 0; k < n; k++) {	/* sorted: min, max, jump, or -(c + 1), jump for a single c */
+		int lo = FSM_AT(r++), hi;
+		if (lo < 0) { lo = -lo - 1; hi = lo; } else hi = FSM_AT(r++);
+		if (c < lo) break;
+		if (c <= hi) { next = state + FSM_AT(r); break; }
+		r++;
+	}
+	if (next == -1) break;
+	state = next;
+	bol = (c == sep);
+}
+return -1;
+#undef FSM_AT
 """
 
 def toBlockLiteral(literal):
@@ -241,9 +293,10 @@ def emitFsm(handlers, maps):
         i += 1
     lexer = Builder.build(hfas, False)
     fsmData = compile_dfa(lexer)
-    rsrc = res_c_runner
+    rsrc = res_c_runner_progmem if cmdargs.progmem == True else res_c_runner
     width = fsmWidthBytes(fsmData)
-    emit(f"static const {fsmWidthToSignedType(width)} fsm_data[] = {{")
+    progmemDecl = " PROGMEM" if cmdargs.progmem == True else ""
+    emit(f"static const {fsmWidthToSignedType(width)} fsm_data[]{progmemDecl} = {{")
     i = 0
     while i < len(fsmData):
         if (i % (40 / width)) == 0:
@@ -260,11 +313,11 @@ def emitFsm(handlers, maps):
     for line in rsrc.splitlines():
         match width:
             case 1:
-                s = line.replace("TYPE","INT8")
+                s = line.replace("TYPE","INT8").replace("PGM_READER","pgm_read_byte")
             case 2:
-                s = line.replace("TYPE","INT16")
+                s = line.replace("TYPE","INT16").replace("PGM_READER","pgm_read_word")
             case _:
-                s = line.replace("TYPE","INT32")
+                s = line.replace("TYPE","INT32").replace("PGM_READER","pgm_read_dword")
         s = fsmReplaceTypes(s)
         s = s.replace("RULE_COUNT",str(len(hfas)))
         emit(s+eol)
@@ -511,7 +564,7 @@ def run():
                 ext = f[1][exti:]
             emit(f"void {cmdargs.prefix}content_{f[0]}(void* {cmdargs.state}) {{{eol}")
             if ext.lower() == ".clasp":
-                cmd = ["python","clasp.py"]
+                cmd = [sys.executable, os.path.join(scriptDir, "clasp.py")]
                 cmd.append(f"{f[1]}")
                 cmd += ["-l", "unix"]
                 cmd += ["-b", cmdargs.block]
@@ -524,7 +577,7 @@ def run():
                 if len(prolStr) > 0:
                     emit ("    ")
                     emit(f"{prolStr}{eol}")
-                result = subprocess.run(cmd,stdout=subprocess.PIPE)
+                result = subprocess.run(cmd,stdout=subprocess.PIPE,check=True)
                 emitLines("    "+result.stdout.decode('utf-8'))
                 
                 if len(epilStr) > 0:
@@ -535,7 +588,7 @@ def run():
                 else:
                     indent = oldindent
             else:
-                cmd = ["python","clstat.py"]
+                cmd = [sys.executable, os.path.join(scriptDir, "clstat.py")]
                 cmd.append(f"{f[1]}")
                 cmd += ["-S", "200"]
                 cmd += ["-T", "OK"]
@@ -551,7 +604,7 @@ def run():
                 if len(prolStr) > 0:
                     emit ("    ")
                     emit(f"{prolStr}{eol}")
-                result = subprocess.run(cmd,stdout=subprocess.PIPE)
+                result = subprocess.run(cmd,stdout=subprocess.PIPE,check=True)
                 emitLines("    "+result.stdout.decode('utf-8'))
                 
                     

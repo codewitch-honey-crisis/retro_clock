@@ -282,43 +282,103 @@ error:
     return false;
 }
 
+// The access point's own address, as four comma-separated numbers. It's
+// deliberately NOT a private address (192.168.x.x, 10.x.x.x, 172.16-31.x.x):
+// Samsung phones (and other Androids with the same option turned on) skip their
+// captive portal check when the check's hostname resolves to a private address,
+// so the "Sign in to network" notification never appears. 4.3.2.1 is a public
+// address, but the portal network has no internet, so the only side effect is
+// that the real 4.3.2.1 can't be reached from a phone joined to the portal.
+// Build with -DCAPTIVE_PORTAL_IP=192,168,4,1 to go back to the ESP-IDF default.
+#ifndef CAPTIVE_PORTAL_IP
+#define CAPTIVE_PORTAL_IP 4, 3, 2, 1
+#endif
+// Also hand out the portal's URL in DHCP option 114 (RFC 8910). Phones only act
+// on it fully over HTTPS, so detection above is what makes the notification
+// appear; define as 0 to leave the option out.
+#ifndef CAPTIVE_PORTAL_DHCP_URI
+#define CAPTIVE_PORTAL_DHCP_URI 1
+#endif
+
 static bool dhcp_set_captiveportal_url(void) {
     if(captive_portal_uri!=NULL) {
         free(captive_portal_uri);
+        captive_portal_uri = NULL;
     }
-    // get the IP of the access point to redirect to
+    // get a handle to configure DHCP with
+    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (netif == NULL) {
+        return false;
+    }
+    // the address can only change while the DHCP server is stopped
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_stop(netif));
     esp_netif_ip_info_t ip_info;
-    esp_netif_get_ip_info(esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"), &ip_info);
+    memset(&ip_info, 0, sizeof(ip_info));
+    esp_netif_set_ip4_addr(&ip_info.ip, CAPTIVE_PORTAL_IP);
+    ip_info.gw = ip_info.ip;  // DHCP hands us out as the router (and, by default, the DNS server)
+    esp_netif_set_ip4_addr(&ip_info.netmask, 255, 255, 255, 0);
+    if (ESP_OK != esp_netif_set_ip_info(netif, &ip_info)) {
+        ESP_LOGE(TAG, "Couldn't set the softAP address");
+        esp_netif_dhcps_start(netif);
+        return false;
+    }
 
     char ip_addr[16];
     inet_ntoa_r(ip_info.ip.addr, ip_addr, 16);
-    ESP_LOGI(TAG, "Set up softAP with IP: %s", ip_addr);
+    ESP_LOGI(TAG, "softAP address: %s", ip_addr);
 
     // turn the IP into a URI
     captive_portal_uri = (char*)malloc(32 * sizeof(char));
     if (captive_portal_uri == NULL) {
+        esp_netif_dhcps_start(netif);
         return false;
     }
     strcpy(captive_portal_uri, "http://");
     strcat(captive_portal_uri, ip_addr);
 
-    // get a handle to configure DHCP with
-    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+#if CAPTIVE_PORTAL_DHCP_URI
     // set the DHCP option 114
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_netif_dhcps_stop(netif));
     if (ESP_OK != esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI, captive_portal_uri, strlen(captive_portal_uri))) {
         free(captive_portal_uri);
+        captive_portal_uri = NULL;
+        esp_netif_dhcps_start(netif);
         return false;
     }
+#endif
     if (ESP_OK != esp_netif_dhcps_start(netif)) {
         free(captive_portal_uri);
+        captive_portal_uri = NULL;
         return false;
     }
     return true;
 }
 
+// how long the "saved" page gets to reach the phone (along with its
+// stylesheet) before the device restarts
+#ifndef CAPTIVE_PORTAL_RESTART_DELAY_MS
+#define CAPTIVE_PORTAL_RESTART_DELAY_MS 2000
+#endif
+static volatile bool restart_pending = false;
+static void restart_task(void* arg) {
+    vTaskDelay(pdMS_TO_TICKS(CAPTIVE_PORTAL_RESTART_DELAY_MS));
+    puts("Configuration saved. Restarting");
+    esp_restart();
+}
+// sends the "saved" page, then restarts the device shortly after
+static void httpd_send_saved_and_restart(void* resp_arg) {
+    httpd_content_saved_clasp(resp_arg);  // frees resp_arg
+    if (!restart_pending) {
+        restart_pending = true;
+        if (pdPASS != xTaskCreate(restart_task, "portal_restart", 2048, NULL, 5, NULL)) {
+            puts("Configuration saved. Restarting");
+            esp_restart();
+        }
+    }
+}
+
 // parse the query parameters and apply them to the settings.
-static void parse_url_and_apply(const char* url) {
+// Returns true when the settings changed and the device needs to restart.
+static bool parse_url_and_apply(const char* url) {
     const char* query = strchr(url, '?');
     // ssid typed in by hand (hidden networks, or anything not in the scan)
     char ssid[129];
@@ -373,7 +433,7 @@ static void parse_url_and_apply(const char* url) {
     }
     // only apply settings when the form was actually submitted
     if(!configured) {
-        return;
+        return false;
     }
     if(set_creds) {
         // a network picked from the dropdown wins over the typed in one
@@ -412,10 +472,7 @@ static void parse_url_and_apply(const char* url) {
     if(set_dark!=old_dark) {
         restart = true;
     }
-    if(restart) {
-        puts("Configuration saved. Restarting");
-        esp_restart();
-    }
+    return restart;
 }
 static esp_err_t httpd_err_handler(httpd_req_t *req, httpd_err_code_t error) {
     ESP_LOGI(TAG,"Sending captive portal redirect");
@@ -439,7 +496,10 @@ static esp_err_t httpd_handle_request(httpd_req_t* req) {
         ESP_LOGE(TAG,"No HTTP handler!");
         return ESP_FAIL;
     }
-    parse_url_and_apply(req->uri);
+    if (parse_url_and_apply(req->uri)) {
+        // answer with the "saved" page instead, and restart after it's sent
+        handler = httpd_send_saved_and_restart;
+    }
     httpd_async_resp_arg_t* resp_arg = (httpd_async_resp_arg_t*)malloc(sizeof(httpd_async_resp_arg_t));
     if (resp_arg == NULL) {
         ESP_LOGE(TAG,"No memory for HTTP request!");
